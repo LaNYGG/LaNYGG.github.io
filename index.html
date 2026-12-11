@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>YouTube Player</title>
+<style>
+  html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden}
+  #wrap{position:relative;width:100%;aspect-ratio:16/9;background:#000}
+  #player,#player iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+  #msg{position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:#fff;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:center;padding:24px;box-sizing:border-box}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="player"></div>
+  <div id="msg"></div>
+</div>
+<script>
+(function(){
+  "use strict";
+  var DEFAULT_ID = "CsRgs9GBky8";
+  var ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
+  var params = new URLSearchParams(location.search);
+  var videoId = params.get("v") || DEFAULT_ID;
+  if (!ID_RE.test(videoId)) videoId = DEFAULT_ID;
+  var start = parseFloat(params.get("start") || "0");
+  if (!isFinite(start) || start < 0) start = 0;
+
+  var player = null;
+  var ready = false;
+  var parentOrigin = null;
+  var timer = null;
+
+  function post(msg){
+    try { window.parent.postMessage(msg, parentOrigin || "*"); } catch(e){}
+  }
+  function showError(code, text){
+    var el = document.getElementById("msg");
+    el.style.display = "flex";
+    el.textContent = text || ("播放器載入失敗（錯誤碼 " + code + "）");
+    post({type:"yt-error", code: code});
+  }
+  function reportState(){
+    if (!player || !ready) return;
+    try {
+      post({
+        type: "yt-state",
+        state: player.getPlayerState(),
+        currentTime: player.getCurrentTime(),
+        duration: player.getDuration()
+      });
+    } catch(e){}
+  }
+  function startTimer(){
+    if (timer) return;
+    timer = setInterval(reportState, 250);
+  }
+
+  window.addEventListener("message", function(ev){
+    var d = ev.data;
+    if (!d || typeof d !== "object" || typeof d.type !== "string") return;
+    if (ev.origin && ev.origin !== "null") parentOrigin = ev.origin;
+    if (!player || !ready) return;
+    try {
+      if (d.type === "yt-play") player.playVideo();
+      else if (d.type === "yt-pause") player.pauseVideo();
+      else if (d.type === "yt-seek") {
+        var s = Number(d.seconds);
+        if (isFinite(s) && s >= 0) player.seekTo(s, true);
+      } else if (d.type === "yt-load") {
+        if (typeof d.videoId === "string" && ID_RE.test(d.videoId)) {
+          var st = Number(d.start || 0);
+          if (!isFinite(st) || st < 0) st = 0;
+          player.loadVideoById({videoId: d.videoId, startSeconds: st});
+        }
+      }
+    } catch(e){}
+  });
+
+  window.onYouTubeIframeAPIReady = function(){
+    player = new YT.Player("player", {
+      host: "https://www.youtube-nocookie.com",
+      videoId: videoId,
+      playerVars: {
+        playsinline: 1,
+        rel: 0,
+        start: Math.floor(start),
+        origin: location.origin
+      },
+      events: {
+        onReady: function(ev){
+          ready = true;
+          var iframe = ev.target.getIframe();
+          if (iframe) {
+            iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+            iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture; fullscreen");
+            iframe.setAttribute("allowfullscreen", "");
+          }
+          post({type:"yt-ready"});
+          reportState();
+        },
+        onStateChange: function(){
+          reportState();
+          startTimer();
+        },
+        onError: function(ev){
+          showError(ev.data);
+        }
+      }
+    });
+  };
+
+  var tag = document.createElement("script");
+  tag.src = "https://www.youtube.com/iframe_api";
+  tag.onerror = function(){ showError("api-load", "YouTube 播放器載入失敗，請檢查網絡後再試。"); };
+  document.head.appendChild(tag);
+
+  setTimeout(function(){
+    if (!ready) showError("timeout", "播放器載入逾時，請重新整理再試。");
+  }, 20000);
+})();
+</script>
+</body>
+</html>
