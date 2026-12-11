@@ -48,6 +48,8 @@
   var pendingLoad = null;
   var pendingPlay = false;
   var fallbackMode = false;
+  var fallbackTimer = null;
+  var loadingDiagTimer = null;
   var fallbackStart = Math.floor(start);
   var diagVisible = params.get("diag") === "1";
   var diag = {
@@ -101,7 +103,7 @@
     };
   }
   function renderDiag(prefix){
-    if (!diagVisible && !fallbackMode) return;
+    if (!diagVisible && !fallbackMode && !prefix) return;
     var d = diagSnapshot();
     var el = document.getElementById("diag");
     el.style.display = "block";
@@ -119,7 +121,19 @@
   }
   function postDiag(eventName){
     post({type:"yt-diag", event:eventName || "update", diag:diagSnapshot()});
-    renderDiag(fallbackMode ? "API 逾時，已切換純播放器，請撳播放掣" : "");
+    if (fallbackMode) {
+      renderDiag("API 逾時，已切換純播放器，請撳播放掣");
+    } else if (!ready && Date.now() - diagStartedAt >= 10000) {
+      renderDiag("播放器載入中，等緊 YouTube API ready");
+    } else if (diagVisible) {
+      renderDiag("");
+    }
+  }
+  function scheduleFallback(delayMs){
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    fallbackTimer = setTimeout(function(){
+      if (!ready) startFallback("timeout");
+    }, delayMs);
   }
   function showError(code, text){
     diag.error = String(code);
@@ -135,6 +149,9 @@
     iframe.addEventListener("load", function(){
       diag.iframeLoad = true;
       diag.iframeLoadMs = Date.now() - diagStartedAt;
+      // Desktop 實測 iframe load 可以啱啱過 20 秒先觸發，onReady
+      // 可能隨後先到。iframe 載入後再俾 20 秒握手，先 fallback。
+      if (!ready && !fallbackMode) scheduleFallback(20000);
       postDiag("iframe-load");
     });
   }
@@ -145,6 +162,8 @@
   }
   function startFallback(reason){
     if (ready || fallbackMode) return;
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    if (loadingDiagTimer) clearInterval(loadingDiagTimer);
     fallbackMode = true;
     diag.fallback = true;
     diag.error = String(reason || "timeout");
@@ -273,6 +292,9 @@
         onReady: function(ev){
           if (fallbackMode) { postDiag("late-api-ready-ignored"); return; }
           ready = true;
+          if (fallbackTimer) clearTimeout(fallbackTimer);
+          if (loadingDiagTimer) clearInterval(loadingDiagTimer);
+          if (!diagVisible) document.getElementById("diag").style.display = "none";
           diag.error = null;
           var iframe = ev.target.getIframe();
           if (iframe) {
@@ -323,9 +345,16 @@
   };
   document.head.appendChild(tag);
 
-  setTimeout(function(){
-    if (!ready) startFallback("timeout");
-  }, 20000);
+  // 總等待延長到 60 秒；iframe load 後會再順延 20 秒（見
+  // watchIframeLoad）。期間每 5 秒更新載入診斷，唔好黑屏無訊息。
+  scheduleFallback(60000);
+  loadingDiagTimer = setInterval(function(){
+    if (ready || fallbackMode) {
+      clearInterval(loadingDiagTimer);
+      return;
+    }
+    postDiag("loading");
+  }, 5000);
 })();
 </script>
 </body>
