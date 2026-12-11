@@ -9,15 +9,16 @@
   html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden}
   #wrap{position:relative;width:100%;aspect-ratio:16/9;background:#000}
   #player,#player iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
-  #msg{position:absolute;inset:0;display:none;flex-direction:column;gap:10px;align-items:center;justify-content:center;color:#fff;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:center;padding:24px;box-sizing:border-box}
-  #msg .diag{font-size:12px;line-height:1.6;color:#c8cede;word-break:break-all;max-width:640px}
+  #msg{position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:#fff;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:center;padding:24px;box-sizing:border-box}
   #hint{position:fixed;left:0;right:0;bottom:0;display:none;align-items:center;justify-content:center;min-height:44px;padding:8px 16px;box-sizing:border-box;background:#171a26;color:#f5efe4;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:center}
+  #diag{position:absolute;left:0;right:0;bottom:0;display:none;padding:6px 10px;box-sizing:border-box;background:rgba(0,0,0,.72);color:#d7f0d0;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;text-align:left;pointer-events:none;word-break:break-all;z-index:3}
 </style>
 </head>
 <body>
 <div id="wrap">
   <div id="player"></div>
   <div id="msg"></div>
+  <div id="diag"></div>
 </div>
 <div id="hint">播放器喺呢個彈出視窗；歌詞同步同控制喺「唱歌學日語」空間嗰邊，唔好閂咗個空間分頁。如果未自動播放，撳上面播放掣一次。</div>
 <script>
@@ -46,45 +47,29 @@
   var timer = null;
   var pendingLoad = null;
   var pendingPlay = false;
-  // YT API 狀態里程碑，連同 origin／ancestorOrigins 一齊經
-  // postMessage 回報俾空間，失敗面板會顯示，用嚟分清楚係邊一步
-  // 卡住（API script 未載入／播放器未建立／等 onReady 逾時）。
-  var ytApiStatus = "page-loaded";
-
-  function diag(){
-    var ancestors = [];
-    try {
-      if (location.ancestorOrigins) {
-        for (var i = 0; i < location.ancestorOrigins.length; i++) {
-          ancestors.push(String(location.ancestorOrigins[i]));
-        }
-      }
-    } catch(e){}
-    return {
-      // 俾外層 sandbox（冇 allow-same-origin）限制嗰陣係 "null"
-      // （opaque origin），YT API 握手好可能就係死喺呢度。
-      origin: String(location.origin || ""),
-      ancestorOrigins: ancestors,
-      ytApi: ytApiStatus,
-      referrer: String(document.referrer || "")
-    };
-  }
-  function diagText(){
-    var d = diag();
-    return "origin " + (d.origin || "—") +
-      " · ancestorOrigins " +
-      (d.ancestorOrigins.length ? d.ancestorOrigins.join(" → ") : "（冇）") +
-      " · YT API " + d.ytApi +
-      (d.referrer ? " · referrer " + d.referrer : "");
-  }
+  var fallbackMode = false;
+  var fallbackStart = Math.floor(start);
+  var diagVisible = params.get("diag") === "1";
+  var diag = {
+    apiScript: "loading",
+    ytObject: false,
+    apiReadyCallback: false,
+    iframeLoad: false,
+    iframeLoadMs: null,
+    origin: null,
+    ancestorOrigins: [],
+    ready: false,
+    fallback: false,
+    error: null,
+    elapsedMs: 0
+  };
+  var diagStartedAt = Date.now();
+  try { diag.origin = location.origin; } catch(e) { diag.origin = "unavailable"; }
+  try {
+    diag.ancestorOrigins = Array.prototype.slice.call(location.ancestorOrigins || []);
+  } catch(e) { diag.ancestorOrigins = []; }
 
   function post(msg){
-    // hello／ready／error／diag 附帶診斷；yt-state 每 250ms 一次，
-    // 唔使附帶，免得刷屏。
-    if (msg.type === "yt-hello" || msg.type === "yt-ready" ||
-        msg.type === "yt-error" || msg.type === "yt-diag") {
-      msg.diag = diag();
-    }
     var targetOrigin = controllerOrigin || "*";
     var targets = [];
     if (window.parent && window.parent !== window) targets.push(window.parent);
@@ -96,19 +81,92 @@
       try { targets[i].postMessage(msg, targetOrigin); } catch(e){}
     }
   }
+  function diagSnapshot(){
+    diag.ytObject = !!(window.YT && window.YT.Player);
+    diag.ready = ready;
+    diag.fallback = fallbackMode;
+    diag.elapsedMs = Date.now() - diagStartedAt;
+    return {
+      apiScript: diag.apiScript,
+      ytObject: diag.ytObject,
+      apiReadyCallback: diag.apiReadyCallback,
+      iframeLoad: diag.iframeLoad,
+      iframeLoadMs: diag.iframeLoadMs,
+      origin: diag.origin,
+      ancestorOrigins: diag.ancestorOrigins.slice(),
+      ready: diag.ready,
+      fallback: diag.fallback,
+      error: diag.error,
+      elapsedMs: diag.elapsedMs
+    };
+  }
+  function renderDiag(prefix){
+    if (!diagVisible && !fallbackMode) return;
+    var d = diagSnapshot();
+    var el = document.getElementById("diag");
+    el.style.display = "block";
+    el.textContent = (prefix ? prefix + " · " : "") +
+      "api=" + d.apiScript +
+      " YT=" + d.ytObject +
+      " apiReady=" + d.apiReadyCallback +
+      " iframeLoad=" + d.iframeLoad +
+      (d.iframeLoadMs === null ? "" : "(" + d.iframeLoadMs + "ms)") +
+      " origin=" + d.origin +
+      " ancestors=" + (d.ancestorOrigins.length ? d.ancestorOrigins.join(",") : "(none)") +
+      " ready=" + d.ready +
+      " fallback=" + d.fallback +
+      (d.error ? " error=" + d.error : "");
+  }
+  function postDiag(eventName){
+    post({type:"yt-diag", event:eventName || "update", diag:diagSnapshot()});
+    renderDiag(fallbackMode ? "API 逾時，已切換純播放器，請撳播放掣" : "");
+  }
   function showError(code, text){
+    diag.error = String(code);
     var el = document.getElementById("msg");
     el.style.display = "flex";
-    el.textContent = "";
-    var main = document.createElement("div");
-    main.textContent = text || ("播放器載入失敗（錯誤碼 " + code + "）");
-    el.appendChild(main);
-    // 黑屏錯誤畫面同時顯示診斷，截圖就睇到 origin 係咪 "null"。
-    var sub = document.createElement("div");
-    sub.className = "diag";
-    sub.textContent = diagText();
-    el.appendChild(sub);
-    post({type:"yt-error", code: code});
+    el.textContent = text || ("播放器載入失敗（錯誤碼 " + code + "）");
+    post({type:"yt-error", code: code, diag: diagSnapshot()});
+    postDiag("error");
+  }
+  function watchIframeLoad(iframe){
+    if (!iframe || iframe.__ytDiagWatched) return;
+    iframe.__ytDiagWatched = true;
+    iframe.addEventListener("load", function(){
+      diag.iframeLoad = true;
+      diag.iframeLoadMs = Date.now() - diagStartedAt;
+      postDiag("iframe-load");
+    });
+  }
+  function fallbackEmbedUrl(id, startSeconds, autoplay){
+    return "https://www.youtube-nocookie.com/embed/" + encodeURIComponent(id) +
+      "?playsinline=1&rel=0&start=" + Math.max(0, Math.floor(startSeconds || 0)) +
+      (autoplay ? "&autoplay=1" : "");
+  }
+  function startFallback(reason){
+    if (ready || fallbackMode) return;
+    fallbackMode = true;
+    diag.fallback = true;
+    diag.error = String(reason || "timeout");
+    var id = pendingLoad ? pendingLoad.videoId : videoId;
+    fallbackStart = Math.floor(pendingLoad ? pendingLoad.start : start);
+    videoId = id;
+    pendingLoad = null;
+    pendingPlay = false;
+    var host = document.getElementById("player");
+    host.innerHTML = "";
+    var iframe = document.createElement("iframe");
+    iframe.src = fallbackEmbedUrl(id, fallbackStart, false);
+    iframe.title = "YouTube video player";
+    iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+    iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture; fullscreen");
+    iframe.setAttribute("allowfullscreen", "");
+    watchIframeLoad(iframe);
+    host.appendChild(iframe);
+    document.getElementById("msg").style.display = "none";
+    post({type:"yt-fallback", code: diag.error, diag: diagSnapshot()});
+    post({type:"yt-error", code: diag.error, fallback:true, diag: diagSnapshot()});
+    postDiag("fallback");
   }
   function reportState(){
     if (!player || !ready) return;
@@ -136,15 +194,39 @@
     try {
       if (d.type === "yt-ping") {
         // 控制方探活：ready 就回 yt-ready，未 ready 回 yt-hello
-        // 證明呢頁活住、等緊 YouTube 播放器（附帶診斷）。
-        if (ready) { post({type:"yt-ready"}); reportState(); }
-        else post({type:"yt-hello"});
+        // 證明呢頁活住、等緊 YouTube 播放器。
+        if (ready) { post({type:"yt-ready", diag:diagSnapshot()}); reportState(); }
+        else if (fallbackMode) post({type:"yt-fallback", code:diag.error, diag:diagSnapshot()});
+        else post({type:"yt-hello", diag:diagSnapshot()});
+        postDiag("ping");
       } else if (d.type === "yt-load") {
         if (typeof d.videoId === "string" && ID_RE.test(d.videoId)) {
           var st = Number(d.start || 0);
           if (!isFinite(st) || st < 0) st = 0;
-          if (player && ready) loadVideo(d.videoId, st);
+          if (fallbackMode) {
+            videoId = d.videoId;
+            fallbackStart = Math.floor(st);
+            diag.iframeLoad = false;
+            diag.iframeLoadMs = null;
+            var fb = document.querySelector("#player iframe");
+            if (fb) fb.src = fallbackEmbedUrl(videoId, fallbackStart, false);
+            postDiag("fallback-load");
+          } else if (player && ready) loadVideo(d.videoId, st);
           else pendingLoad = {videoId: d.videoId, start: st};
+        }
+      } else if (fallbackMode) {
+        // 純 iframe 無 API：跳句靠重新載入 start 參數；播放/暫停
+        // 交返用戶撳播放器本身，唔好亂 reload 令播放位置重置。
+        if (d.type === "yt-seek") {
+          var fs = Number(d.seconds);
+          if (isFinite(fs) && fs >= 0) {
+            fallbackStart = Math.floor(fs);
+            diag.iframeLoad = false;
+            diag.iframeLoadMs = null;
+            var sfb = document.querySelector("#player iframe");
+            if (sfb) sfb.src = fallbackEmbedUrl(videoId, fallbackStart, true);
+            postDiag("fallback-seek");
+          }
         }
       } else if (!player || !ready) {
         // 未 ready 之前收到嘅 play 先記低，ready 之後補做。
@@ -163,39 +245,45 @@
   });
 
   // 一載入就通知控制方呢頁活住（彈窗模式俾 opener，嵌入模式俾
-  // parent），唔使等 YouTube API 載完先有回應；附帶診斷。
-  post({type:"yt-hello"});
+  // parent），唔使等 YouTube API 載完先有回應。
+  post({type:"yt-hello", diag:diagSnapshot()});
+  postDiag("init");
 
   window.onYouTubeIframeAPIReady = function(){
-    ytApiStatus = "api-ready";
-    post({type:"yt-diag"});
-    // origin 參數要係呢頁真 origin，YouTube 先對得上 postMessage
-    // 通道；俾外層 sandbox 變 opaque（location.origin "null"）嗰陣
-    // 寫 "null" 會令握手失敗，改寫返呢頁嘅真網址。
-    var embedOrigin =
-      location.origin && location.origin !== "null"
-        ? location.origin
-        : "https://lanygg.github.io";
+    diag.apiReadyCallback = true;
+    postDiag("api-ready-callback");
+    if (fallbackMode) return;
+    var playerVars = {
+      playsinline: 1,
+      rel: 0,
+      start: Math.floor(start)
+    };
+    // Desktop 空間 iframe 可能欠 allow-same-origin，令呢頁變
+    // opaque origin（location.origin === "null"）。唔可以將字串
+    // "null" 當 origin 傳俾 YouTube；呢種情況省略 origin 參數。
+    // 正常 https（包括 iPhone 已確認可用路徑）維持傳真 origin。
+    if (diag.origin && diag.origin !== "null" && diag.origin !== "unavailable") {
+      playerVars.origin = diag.origin;
+    }
     player = new YT.Player("player", {
       host: "https://www.youtube-nocookie.com",
       videoId: videoId,
-      playerVars: {
-        playsinline: 1,
-        rel: 0,
-        start: Math.floor(start),
-        origin: embedOrigin
-      },
+      playerVars: playerVars,
       events: {
         onReady: function(ev){
+          if (fallbackMode) { postDiag("late-api-ready-ignored"); return; }
           ready = true;
-          ytApiStatus = "player-ready";
+          diag.error = null;
           var iframe = ev.target.getIframe();
           if (iframe) {
+            watchIframeLoad(iframe);
             iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
             iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture; fullscreen");
             iframe.setAttribute("allowfullscreen", "");
           }
-          post({type:"yt-ready"});
+          document.getElementById("msg").style.display = "none";
+          post({type:"yt-ready", diag:diagSnapshot()});
+          postDiag("ready");
           if (pendingLoad) {
             loadVideo(pendingLoad.videoId, pendingLoad.start);
             pendingLoad = null;
@@ -209,32 +297,34 @@
           startTimer();
         },
         onStateChange: function(){
+          if (fallbackMode) return;
           reportState();
           startTimer();
         },
         onError: function(ev){
-          ytApiStatus = "player-error:" + ev.data;
+          if (fallbackMode) { postDiag("late-api-error-ignored"); return; }
           showError(ev.data);
         }
       }
     });
-    ytApiStatus = "player-created";
-    post({type:"yt-diag"});
+    try { watchIframeLoad(player.getIframe()); } catch(e){}
+    postDiag("player-created");
   };
 
   var tag = document.createElement("script");
   tag.src = "https://www.youtube.com/iframe_api";
+  tag.onload = function(){
+    diag.apiScript = "loaded";
+    postDiag("api-script-load");
+  };
   tag.onerror = function(){
-    ytApiStatus = "api-load-error";
+    diag.apiScript = "error";
     showError("api-load", "YouTube 播放器載入失敗，請檢查網絡後再試。");
   };
   document.head.appendChild(tag);
 
   setTimeout(function(){
-    if (!ready) {
-      ytApiStatus = "timeout";
-      showError("timeout", "播放器載入逾時，請重新整理再試。");
-    }
+    if (!ready) startFallback("timeout");
   }, 20000);
 })();
 </script>
