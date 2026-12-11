@@ -1,0 +1,12 @@
+{
+  "name": "唱歌學日語",
+  "short_name": "唱歌學日語",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#141926",
+  "theme_color": "#141926",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
