@@ -10,6 +10,7 @@
   #wrap{position:relative;width:100%;aspect-ratio:16/9;background:#000}
   #player,#player iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
   #msg{position:absolute;inset:0;display:none;align-items:center;justify-content:center;color:#fff;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:center;padding:24px;box-sizing:border-box}
+  #hint{position:fixed;left:0;right:0;bottom:0;display:none;align-items:center;justify-content:center;min-height:44px;padding:8px 16px;box-sizing:border-box;background:#171a26;color:#f5efe4;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:center}
 </style>
 </head>
 <body>
@@ -17,6 +18,7 @@
   <div id="player"></div>
   <div id="msg"></div>
 </div>
+<div id="hint">播放器喺呢個彈出視窗；歌詞同步同控制喺「唱歌學日語」空間嗰邊，唔好閂咗個空間分頁。如果未自動播放，撳上面播放掣一次。</div>
 <script>
 (function(){
   "use strict";
@@ -27,14 +29,34 @@
   if (!ID_RE.test(videoId)) videoId = DEFAULT_ID;
   var start = parseFloat(params.get("start") || "0");
   if (!isFinite(start) || start < 0) start = 0;
+  // 彈出視窗模式：空間用 window.open 開呢頁（?popup=1），控制方係
+  // window.opener，唔係 window.parent（彈窗入面 parent 即係自己）。
+  // 嵌入模式（手機 app iframe）就係 parent。兩邊都支援，同一套協定。
+  var popupMode = params.get("popup") === "1" ||
+    (!!window.opener && window.parent === window);
+  if (popupMode) {
+    document.title = "唱歌學日語 · 播放器";
+    document.getElementById("hint").style.display = "flex";
+  }
 
   var player = null;
   var ready = false;
-  var parentOrigin = null;
+  var controllerOrigin = null;
   var timer = null;
+  var pendingLoad = null;
+  var pendingPlay = false;
 
   function post(msg){
-    try { window.parent.postMessage(msg, parentOrigin || "*"); } catch(e){}
+    var targetOrigin = controllerOrigin || "*";
+    var targets = [];
+    if (window.parent && window.parent !== window) targets.push(window.parent);
+    if (window.opener && window.opener !== window &&
+        targets.indexOf(window.opener) === -1) {
+      targets.push(window.opener);
+    }
+    for (var i = 0; i < targets.length; i++) {
+      try { targets[i].postMessage(msg, targetOrigin); } catch(e){}
+    }
   }
   function showError(code, text){
     var el = document.getElementById("msg");
@@ -57,27 +79,46 @@
     if (timer) return;
     timer = setInterval(reportState, 250);
   }
+  function loadVideo(id, startSeconds){
+    player.loadVideoById({videoId: id, startSeconds: startSeconds});
+  }
 
   window.addEventListener("message", function(ev){
     var d = ev.data;
     if (!d || typeof d !== "object" || typeof d.type !== "string") return;
-    if (ev.origin && ev.origin !== "null") parentOrigin = ev.origin;
-    if (!player || !ready) return;
+    if (ev.origin && ev.origin !== "null") controllerOrigin = ev.origin;
     try {
-      if (d.type === "yt-play") player.playVideo();
-      else if (d.type === "yt-pause") player.pauseVideo();
-      else if (d.type === "yt-seek") {
-        var s = Number(d.seconds);
-        if (isFinite(s) && s >= 0) player.seekTo(s, true);
+      if (d.type === "yt-ping") {
+        // 控制方探活：ready 就回 yt-ready，未 ready 回 yt-hello
+        // 證明呢頁活住、等緊 YouTube 播放器。
+        if (ready) { post({type:"yt-ready"}); reportState(); }
+        else post({type:"yt-hello"});
       } else if (d.type === "yt-load") {
         if (typeof d.videoId === "string" && ID_RE.test(d.videoId)) {
           var st = Number(d.start || 0);
           if (!isFinite(st) || st < 0) st = 0;
-          player.loadVideoById({videoId: d.videoId, startSeconds: st});
+          if (player && ready) loadVideo(d.videoId, st);
+          else pendingLoad = {videoId: d.videoId, start: st};
         }
+      } else if (!player || !ready) {
+        // 未 ready 之前收到嘅 play 先記低，ready 之後補做。
+        if (d.type === "yt-play") pendingPlay = true;
+      } else if (d.type === "yt-play") player.playVideo();
+      else if (d.type === "yt-pause") player.pauseVideo();
+      else if (d.type === "yt-seek") {
+        var s = Number(d.seconds);
+        if (isFinite(s) && s >= 0) player.seekTo(s, true);
       }
     } catch(e){}
   });
+
+  window.addEventListener("pagehide", function(){
+    post({type:"yt-closed"});
+  });
+
+  // 一載入就通知控制方呢頁活住（彈窗模式俾 opener，嵌入模式俾
+  // parent），唔使等 YouTube API 載完先有回應。
+  post({type:"yt-hello"});
 
   window.onYouTubeIframeAPIReady = function(){
     player = new YT.Player("player", {
@@ -99,7 +140,17 @@
             iframe.setAttribute("allowfullscreen", "");
           }
           post({type:"yt-ready"});
+          if (pendingLoad) {
+            loadVideo(pendingLoad.videoId, pendingLoad.start);
+            pendingLoad = null;
+          } else if (popupMode || pendingPlay) {
+            // 彈窗係用戶撳掣開嘅，嘗試自動播放；俾瀏覽器擋住嘅話
+            // 用戶撳一次播放器上面嘅播放掣就得，狀態照樣回報。
+            try { player.playVideo(); } catch(e){}
+          }
+          pendingPlay = false;
           reportState();
+          startTimer();
         },
         onStateChange: function(){
           reportState();
